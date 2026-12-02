@@ -7,8 +7,6 @@ import java.io.InputStream;
 import java.nio.file.*;
 import java.util.logging.Logger;
 
-import com.globalload.LibraryLoaderJNI;
-
 /**
  * A simple library class which helps with loading dynamic libraries stored in the JAR archive.
  * These libraries usually contain implementation of some methods in native code (using JNI - Java
@@ -68,11 +66,12 @@ public class NativeUtils2 {
             copyFileToDir(libPath, temporaryDir);
         }
 
-        /* Load the required libraries globally (RTLD_GLOBAL | RTLD_LAZY) in the given order */
+        /* Load the required libraries in the given order. libswigfaiss.so then finds them
+         * by SONAME (and through its DT_RPATH $ORIGIN): no global (RTLD_GLOBAL) loading needed */
         for (String libPath : requiredLibPaths) {
             File tempLibToLoadBefore = new File(temporaryDir, baseName(libPath));
             try{
-                LibraryLoaderJNI.loadLibrary(tempLibToLoadBefore.getAbsolutePath());
+                System.load(tempLibToLoadBefore.getAbsolutePath());
             } catch (UnsatisfiedLinkError e){
                 LOGGER.warning(e.getMessage());
             }

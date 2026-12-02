@@ -1,164 +1,114 @@
 name: Build and Release
-on: [push]
+on:
+  push:                    # every branch (CI) and every tag (releases: "<v>" or "<v>-rcN")
+  workflow_dispatch:       # usable only once this file is on the default branch
+    inputs:
+      rc:
+        description: "Pre-release number: publishes <version>-rc<N> from the selected branch. Empty = official release (master only)"
+        required: false
+        default: ""
+      maven_central:
+        description: "Also run the Maven Central job (needs the repository variable PUBLISH_TO_MAVEN_CENTRAL=true)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-
   build:
     runs-on: ubuntu-latest
-    name: Build
     steps:
-      - uses: actions/checkout@master
-        with:
-          submodules: true
-
-      # Build the image in the job and run that very image. Going through a
-      # package registry under a fixed name can hand the next step an older
-      # image, and does not work in a fork.
-      - name: Build Faiss and the JNI wrapper
-        run: docker build -t jfaiss-cpu .
-
-      # The image's entry point copies the generated Java sources and the
-      # native libraries to /github/workspace/build.
-      - name: Copy the build output out of the image
-        run: docker run --rm -v "${{ github.workspace }}":/github/workspace jfaiss-cpu
-
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      # Build the image in the job and run that very image (see the Dockerfile's ENTRYPOINT):
+      # it copies the generated Java sources and the native libraries to ./build.
+      - run: docker build -t jfaiss-cpu .
+      - run: docker run --rm -v "${{ github.workspace }}":/github/workspace jfaiss-cpu
       - uses: actions/upload-artifact@v4
-        with:
-          name: faiss_JNI_and_SO
-          path: build
+        with: { name: faiss_JNI_and_SO, path: build }
 
-  verify:
-    if: github.event_name == 'push' && github.ref != 'refs/heads/master'
+  verify:                  # runs for EVERY push, master included
     needs: build
     runs-on: ubuntu-latest
-    name: Verify
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v2
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: faiss_JNI_and_SO
-          path: build_copy
-
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: faiss_JNI_and_SO, path: build_copy }
       - name: Move build artifacts
         run: |
-          rm -rf src/main/java/com/vectorsearch/faiss/swig
+          rm -rf src/main/java/com/vectorsearch/faiss/swig src/main/resources
           cp -r build_copy/java/com/vectorsearch/faiss/swig src/main/java/com/vectorsearch/faiss/swig
-          rm -rf src/main/resources
           cp -r build_copy/resources src/main/resources
-
-      - uses: actions/setup-java@v1
-        with:
-          java-version: "11"
-
-      # The native library picks its SIMD level from the CPU: record what
-      # this run was able to exercise.
-      - name: Show the CPU of the runner
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "11" }
+      - name: Show the CPU of the runner (the native library picks its SIMD level from it)
         run: |
           grep -m1 'model name' /proc/cpuinfo
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|bmi2|avx512.*)$' | tr '\n' ' '
-
+      - name: Compute the version
+        id: v
+        env:
+          RC: ${{ inputs.rc }}
+        run: |
+          BASE=$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            V="$GITHUB_REF_NAME"
+            case "$V" in
+              "$BASE"|"$BASE"-rc[0-9]*) ;;
+              *) echo "Tag $V does not match the pom version $BASE"; exit 1 ;;
+            esac
+          elif [ -n "$RC" ]; then
+            V="$BASE-rc$RC"
+          else
+            V="$BASE"
+          fi
+          mvn -B -q versions:set -DnewVersion="$V" -DgenerateBackupPoms=false
+          echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Run the tests at each SIMD level
-        run: mvn --batch-mode --update-snapshots verify
-
+        run: mvn -B verify
       - name: Check the system requirements of the native libraries and class files
         run: ci/check-abi.sh src/main/resources target/classes
-
       - name: Check the members used by code compiled against 1.7.0
         run: java ci/ApiCheck.java target/classes compat/required-api.txt
-
-      - run: mkdir staging && cp target/*.jar staging
+      - name: Stage the release files
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          mkdir staging && cp "target/jfaiss-cpu-$V.jar" pom.xml staging/
+          (cd staging && sha256sum "jfaiss-cpu-$V.jar" > "jfaiss-cpu-$V.jar.sha256")
       - uses: actions/upload-artifact@v4
-        with:
-          name: jfaiss-cpu
-          path: staging
+        with: { name: jfaiss-cpu, path: staging }
 
-  publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: build
+  release:                 # never depends on maven-central
+    needs: verify
+    if: >-
+      github.ref_type == 'tag' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.rc != '' || github.ref == 'refs/heads/master'))
     runs-on: ubuntu-latest
-    name: Publish to Maven Central and Release
+    permissions: { contents: write }
     steps:
-      - name: Checkout
-        uses: actions/checkout@v2
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: faiss_JNI_and_SO
-          path: build_copy
-
-      - name: Move build artifacts
+      - uses: actions/download-artifact@v4
+        with: { name: jfaiss-cpu, path: staging }
+      - name: Create the GitHub release (idempotent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.verify.outputs.version }}
         run: |
-          rm -rf src/main/java/com/vectorsearch/faiss/swig
-          cp -r build_copy/java/com/vectorsearch/faiss/swig src/main/java/com/vectorsearch/faiss/swig
-          rm -rf src/main/resources
-          cp -r build_copy/resources src/main/resources
+          if gh release view "$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $V already exists, nothing to do"; exit 0
+          fi
+          PRE=""; case "$V" in *-rc*) PRE="--prerelease";; esac
+          gh release create "$V" staging/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "jfaiss-cpu $V" --notes "SHA-256: $(cat "staging/jfaiss-cpu-$V.jar.sha256")" $PRE
 
-      - name: Extract FAISS version
-        id: faiss_version
-        run: |
-          echo "version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)" >> $GITHUB_OUTPUT
-
-      - name: Set version
-        id: version
-        run: |
-          VERSION="${FAISS_VERSION}"
-          mvn -B versions:set -DnewVersion=$VERSION
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-        env:
-          FAISS_VERSION: ${{ steps.faiss_version.outputs.version }}
-
-      - name: Read GPG private key
-        run: echo -ne "$GPG_PRIVATE_KEY" | base64 --decode > $RUNNER_TEMP/key.asc
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.MAVEN_SECRING_GPG_BASE64 }}
-
-      - name: Set up Maven Central Repository
-        uses: warrenseine/setup-java@v1
-        env:
-          ACTIONS_ALLOW_UNSECURE_COMMANDS: true
-        with:
-          java-version: "11"
-          java-package: jdk
-          architecture: x64
-          server-id: ossrh
-          server-username: MAVEN_USERNAME
-          server-password: MAVEN_PASSWORD
-          gpg-private-key-path: ${{ runner.temp }}/key.asc
-          gpg-passphrase: MAVEN_GPG_PASSPHRASE
-
-      - name: Clean GPG private key
-        if: ${{ always() }}
-        run: rm -f $RUNNER_TEMP/key.asc
-
-      - name: Publish to the Maven Central Repository
-        run: mvn -B -DskipTests -P deploy deploy
-        env:
-          MAVEN_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-          MAVEN_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_SECRING_PASSWORD }}
-
-      - name: Create release
-        id: release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.version.outputs.version }}
-          release_name: Release ${{ steps.version.outputs.version }}
-          draft: false
-          prerelease: false
-
-      - name: Upload release asset
-        uses: actions/upload-release-asset@v1
-        env:
-          ACTIONS_ALLOW_UNSECURE_COMMANDS: true
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.release.outputs.upload_url }}
-          asset_path: ./target/jfaiss-cpu-${{ steps.version.outputs.version }}.jar
-          asset_name: jfaiss-cpu-${{ steps.version.outputs.version }}.jar
-          asset_content_type: application/java-archive
+  maven-central:           # optional; off unless the repository variable is set
+    needs: verify
+    if: >-
+      vars.PUBLISH_TO_MAVEN_CENTRAL == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.maven_central)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Maven Central publishing is not configured (OSSRH is shut down; Central Portal migration pending)"

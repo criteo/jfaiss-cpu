@@ -24,7 +24,7 @@
 // and the getitem/setitem indices. Combined with `typedef int64_t size_t`
 // below, that would turn `floatArray(int)` / `getitem(int)` / `setitem(int, .)`
 // into `long` versions on the Java side and break binary compatibility with
-// code compiled against jfaiss-cpu <= 1.7.0 (e.g. faiss-jni:
+// code compiled against jfaiss-cpu <= 1.7.0 (it would fail with
 // NoSuchMethodError floatArray.<init>(I)V). Keep SWIG 4.0's `int`-indexed
 // array classes with a local copy of its %array_class macro (C++ branch).
 %define JFAISS_INT_ARRAY_CLASS(TYPE,NAME)
@@ -769,7 +769,7 @@ static void faiss_IndexIVF_max_codes_set(faiss::IndexIVF* self, size_t v) {
 #ifdef SWIGJAVA
 // FAISS 1.13 added a trailing `bool own_invlists = true` to this constructor.
 // Hide the 7-argument C++ form so that the SWIG overload numbering stays the
-// same as with FAISS 1.7.0 (faiss-jni calls these natives directly):
+// same as with FAISS 1.7.0 (existing callers use these natives directly):
 //   new_IndexIVFPQ__SWIG_0(quantizer, d, nlist, M, nbits, metric)
 //   new_IndexIVFPQ__SWIG_1(quantizer, d, nlist, M, nbits)
 //   new_IndexIVFPQ__SWIG_2()
